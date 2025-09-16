@@ -1,0 +1,476 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <SoftwareSerial.h>
+#include <Wire.h>               // I2C library for OLED
+#include <Adafruit_GFX.h>       // Graphics library for OLED
+#include <Adafruit_SSD1306.h>   // SSD1306 OLED library
+
+#define SS_PIN 10    // RC522 Slave Select
+#define RST_PIN 9    // RC522 Reset
+#define ESP_RX 2     // Arduino RX (connect to ESP8266 D2/TX, GPIO 4)
+#define ESP_TX 3     // Arduino TX (connect to ESP8266 D1/RX, GPIO 5)
+#define GREEN_LED 4  // Green LED pin
+#define RED_LED 5    // Red LED pin
+#define BUZZER_PIN 6 // Buzzer pin
+#define SCREEN_WIDTH 128 // OLED display width, in pixels
+#define SCREEN_HEIGHT 32 // OLED display height, in pixels (0.91-inch)
+#define OLED_RESET -1    // Reset pin (not used, set to -1)
+
+// Initialize OLED display (I2C address 0x3C is common for SSD1306)
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+MFRC522 rfid(SS_PIN, RST_PIN); // RC522 instance
+SoftwareSerial espSerial(ESP_RX, ESP_TX); // Serial to ESP8266
+
+String espIP = "Waiting for IP..."; // Store ESP8266 IP address
+
+void setup() {
+  Serial.begin(9600);      // Serial Monitor for debugging
+  espSerial.begin(9600);   // Serial to ESP8266
+  SPI.begin();             // Initialize SPI bus
+  rfid.PCD_Init();         // Initialize RC522
+
+  // Initialize OLED display
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    for (;;); // Halt if OLED fails
+  }
+  display.clearDisplay();
+  display.setTextSize(1);      // Text size 1 (6x8 pixels per char)
+  display.setTextColor(SSD1306_WHITE); // White text on black background
+  display.setCursor(0, 0);     // Start at top-left corner
+  display.println(F("Tap RFID tag..."));
+  display.println(espIP.substring(0, 21)); // Limit to ~21 chars
+  display.display();
+
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+  Serial.println("Tap an RFID/NFC tag on the reader...");
+}
+
+void loop() {
+  // Check for incoming data from ESP8266
+  if (espSerial.available()) {
+    String received = espSerial.readStringUntil('\n');
+    received.trim();
+    if (received != "") {
+      Serial.println("Received from ESP8266: " + received);
+      // Check if the received data is an IP address (contains dots)
+      if (received.indexOf('.') != -1 && received.indexOf("HTTP") == -1) {
+        espIP = received; // Store IP address
+        // Update OLED with IP
+        display.clearDisplay();
+        display.setCursor(0, 0);
+        display.println(F("Tap RFID tag..."));
+        display.println(espIP.substring(0, 21)); // Limit to ~21 chars
+        display.display();
+      }
+    }
+  }
+
+  // Check if a new card is present
+  if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+    Serial.print("UID: ");
+    String uidString = "";
+    // Read and format UID
+    for (byte i = 0; i < rfid.uid.size; i++) {
+      Serial.print(rfid.uid.uidByte[i] < 0x10 ? " 0" : " ");
+      Serial.print(rfid.uid.uidByte[i], HEX);
+      uidString += String(rfid.uid.uidByte[i] < 0x10 ? "0" : "");
+      uidString += String(rfid.uid.uidByte[i], HEX);
+    }
+    Serial.println();
+
+    // Display UID on OLED
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print(F("UID: "));
+    display.println(uidString.substring(0, 12)); // Limit to ~12 chars
+    display.display();
+
+    // Send UID to ESP8266
+    espSerial.println(uidString);
+    espSerial.flush(); // Ensure UID is sent
+    Serial.println("Sent to ESP8266: " + uidString);
+
+    // Wait for response from ESP8266
+    String response = "";
+    unsigned long startTime = millis();
+    while (millis() - startTime < 10000) { // Wait up to 10 seconds
+      if (espSerial.available()) {
+        response = espSerial.readStringUntil('\n');
+        response.trim();
+        if (response != "") {
+          Serial.println("Received response: " + response);
+          break;
+        }
+      }
+    }
+
+    // Process the response and control LEDs + Buzzer
+    // Update OLED with status
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.print(F("UID: "));
+    display.println(uidString.substring(0, 12)); // Show UID
+    if (response.indexOf("HTTP 200") != -1) {
+      Serial.println("Attendance Success: Green LED blink, High-pitch beeps");
+      display.setCursor(0, 16); // Second line
+      display.println(F("Status: Success"));
+      display.display();
+      for (int i = 0; i < 3; i++) {
+        digitalWrite(GREEN_LED, HIGH);
+        tone(BUZZER_PIN, 1000); // 1000 Hz for success
+        delay(200); // Short beep
+        digitalWrite(GREEN_LED, LOW);
+        noTone(BUZZER_PIN);
+        delay(300);
+      }
+    } else if (response.indexOf("HTTP 429") != -1 || response.indexOf("HTTP 404") != -1) {
+      Serial.println("Attendance Error: Red LED blink, Low-pitch beeps");
+      display.setCursor(0, 16);
+      display.println(F("Status: Error"));
+      display.display();
+      for (int i = 0; i < 3; i++) {
+        digitalWrite(RED_LED, HIGH);
+        tone(BUZZER_PIN, 500); // 500 Hz for error
+        delay(400); // Longer beep
+        digitalWrite(RED_LED, LOW);
+        noTone(BUZZER_PIN);
+        delay(300);
+      }
+    } else {
+      Serial.println("No valid response: Red LED blink, Single low beep");
+      display.setCursor(0, 16);
+      display.println(F("Status: No Resp"));
+      display.display();
+      digitalWrite(RED_LED, HIGH);
+      tone(BUZZER_PIN, 300); // 300 Hz for no response
+      delay(200); // Short beep
+      digitalWrite(RED_LED, LOW);
+      noTone(BUZZER_PIN);
+    }
+
+    // Halt the card
+    rfid.PICC_HaltA();
+    delay(1000); // Prevent multiple reads
+  }
+}
+
+
+
+
+
+
+
+
+
+
+#include <DMDESP.h>
+#include <fonts/Mono5x7.h>
+#include <SoftwareSerial.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266HTTPClient.h>
+#include <ArduinoJson.h>
+#include <EEPROM.h>
+
+#define DISPLAYS_WIDE 1
+#define DISPLAYS_HIGH 1
+#define RX_PIN D1  // GPIO 5 (RX, connect to Arduino TX, Pin 3)
+#define TX_PIN D2  // GPIO 4 (TX, connect to Arduino RX, Pin 2)
+DMDESP Disp(DISPLAYS_WIDE, DISPLAYS_HIGH);
+
+// Wi-Fi credentials
+const char* ssid = "Wifi";
+const char* password = "Boobalan@1234";
+
+// EEPROM addresses
+#define EEPROM_SIZE 129
+#define FLAG_ADDR 0
+#define SERVER_URL_ADDR 1
+#define EVENTS_URL_ADDR 65
+#define URL_MAX_LEN 64
+
+// URL buffers (read from EEPROM)
+char serverBaseUrl[URL_MAX_LEN] = "http://192.168.29.104:5000/";
+char eventsApiUrl[URL_MAX_LEN] = "http://192.168.29.104:3000/api/events";
+
+// Array for static and scrolling text
+struct TextPair {
+  String staticText;
+  String scrollText;
+};
+TextPair Texts[3];
+int numTexts = 0;
+
+SoftwareSerial unoSerial(RX_PIN, TX_PIN);
+ESP8266WebServer server(80);
+WiFiClient client;
+String latestUID = "";
+String lastResponse = "";
+
+// HTML for registration and URL update
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><title>RFID System</title>
+<style>body{font-family:Arial;margin:20px}.container{max-width:600px;margin:auto}
+h1,h2{text-align:center}.uid-box{padding:10px;border:1px solid #ccc;margin-bottom:20px}
+form{text-align:center}select,input[type=email],input[type=text]{padding:5px;margin:10px;width:200px}
+input[type=submit]{padding:10px 20px;background:#4CAF50;color:white;border:none}
+.response{padding:10px;margin-top:20px;border:1px solid #ccc}</style>
+</head><body><div class='container'>
+<h1>RFID Registration</h1>
+<div class='uid-box'>UID: <strong>%s</strong></div>
+<form action='/register' method='POST'>
+<select name='role' required>
+<option value='student'>Student</option>
+<option value='staff'>Staff</option>
+<option value='department_head'>Dept Head</option>
+</select><br>
+<input type='email' name='email' required placeholder='Email'><br>
+<input type='hidden' name='uid' value='%s'>
+<input type='submit' value='Register'>
+</form>
+<h2>Update Server URLs</h2>
+<form action='/update_urls' method='POST'>
+<input type='text' name='server_url' placeholder='Server URL' value='%s' required><br>
+<input type='text' name='events_url' placeholder='Events API URL' value='%s' required><br>
+<input type='submit' value='Update URLs'>
+</form>
+<div class='response'>%s</div>
+</div></body></html>
+)rawliteral";
+
+void readEEPROM() {
+  EEPROM.begin(EEPROM_SIZE);
+  if (EEPROM.read(FLAG_ADDR) == 1) {
+    // Read URLs from EEPROM
+    for (int i = 0; i < URL_MAX_LEN - 1; i++) {
+      serverBaseUrl[i] = EEPROM.read(SERVER_URL_ADDR + i);
+      if (serverBaseUrl[i] == 0) break;
+    }
+    serverBaseUrl[URL_MAX_LEN - 1] = 0;
+    for (int i = 0; i < URL_MAX_LEN - 1; i++) {
+      eventsApiUrl[i] = EEPROM.read(EVENTS_URL_ADDR + i);
+      if (eventsApiUrl[i] == 0) break;
+    }
+    eventsApiUrl[URL_MAX_LEN - 1] = 0;
+  } else {
+    // Write default URLs to EEPROM
+    writeEEPROM();
+  }
+  EEPROM.end();
+}
+
+void writeEEPROM() {
+  EEPROM.begin(EEPROM_SIZE);
+  EEPROM.write(FLAG_ADDR, 1);
+  for (int i = 0; i < URL_MAX_LEN; i++) {
+    EEPROM.write(SERVER_URL_ADDR + i, serverBaseUrl[i]);
+    if (serverBaseUrl[i] == 0) break;
+  }
+  for (int i = 0; i < URL_MAX_LEN; i++) {
+    EEPROM.write(EVENTS_URL_ADDR + i, eventsApiUrl[i]);
+    if (eventsApiUrl[i] == 0) break;
+  }
+  EEPROM.commit();
+  EEPROM.end();
+}
+
+void handleRoot() {
+  char html[2048];
+  snprintf_P(html, sizeof(html), index_html,
+             latestUID == "" ? "None" : latestUID.c_str(),
+             latestUID.c_str(),
+             serverBaseUrl,
+             eventsApiUrl,
+             lastResponse == "" ? "" : lastResponse.c_str());
+  server.send(200, "text/html", html);
+}
+
+void handleRegister() {
+  if (server.method() == HTTP_POST) {
+    String role = server.arg("role");
+    String uid = server.arg("uid");
+    String email = server.arg("email");
+    
+    if (role == "" || uid == "" || email == "") {
+      lastResponse = "Error: Missing fields";
+      server.sendHeader("Location", "/");
+      server.send(303);
+      return;
+    }
+
+    HTTPClient http;
+    String url = String(serverBaseUrl) + "data?action=register&uid=" + uid + "&email=" + email + "&role=" + role;
+    http.begin(client, url);
+    int httpCode = http.GET();
+    if (httpCode > 0) {
+      lastResponse = "HTTP " + String(httpCode) + ": " + http.getString();
+    } else {
+      lastResponse = "HTTP Error: " + http.errorToString(httpCode);
+    }
+    http.end();
+
+    server.sendHeader("Location", "/");
+    server.send(303);
+  }
+}
+
+void handleUpdateUrls() {
+  if (server.method() == HTTP_POST) {
+    String newServerUrl = server.arg("server_url");
+    String newEventsUrl = server.arg("events_url");
+    
+    if (newServerUrl != "" && newEventsUrl != "") {
+      if (newServerUrl.length() < URL_MAX_LEN && newEventsUrl.length() < URL_MAX_LEN) {
+        strncpy(serverBaseUrl, newServerUrl.c_str(), URL_MAX_LEN - 1);
+        serverBaseUrl[URL_MAX_LEN - 1] = 0;
+        strncpy(eventsApiUrl, newEventsUrl.c_str(), URL_MAX_LEN - 1);
+        eventsApiUrl[URL_MAX_LEN - 1] = 0;
+        writeEEPROM();
+        lastResponse = "URLs updated and saved to EEPROM";
+      } else {
+        lastResponse = "Error: URLs too long (max 63 chars)";
+      }
+    } else {
+      lastResponse = "Error: Missing URL fields";
+    }
+    server.sendHeader("Location", "/");
+    server.send(303);
+  }
+}
+
+void handleAttendance(String uid) {
+  HTTPClient http;
+  String url = String(serverBaseUrl) + "attendance?uid=" + uid;
+  http.begin(client, url);
+  int httpCode = http.GET();
+  if (httpCode > 0) {
+    lastResponse = "Attendance HTTP " + String(httpCode) + ": " + http.getString();
+  } else {
+    lastResponse = "Attendance HTTP Error: " + http.errorToString(httpCode);
+  }
+  http.end();
+  Serial.println("Sending to Arduino: " + lastResponse);
+  unoSerial.println(lastResponse);
+  unoSerial.flush();
+}
+
+void fetchEventData() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin(client, eventsApiUrl);
+    int httpCode = http.GET();
+
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
+      DynamicJsonDocument doc(256);
+      deserializeJson(doc, payload);
+
+      numTexts = 0;
+      for (JsonObject event : doc.as<JsonArray>()) {
+        String ref = event["ref"].as<String>();
+        String data = event["data"].as<String>();
+        Texts[numTexts].staticText = ref;
+        Texts[numTexts].scrollText = data;
+        numTexts++;
+        if (numTexts >= 3) break;
+      }
+    } else {
+      Serial.print("Event API failed: ");
+      Serial.println(httpCode);
+      Texts[0].staticText = "12345";
+      Texts[0].scrollText = "10 Sep 2025,Tea-Rs.10,Coffee-Rs.15";
+      Texts[1].staticText = "738839";
+      Texts[1].scrollText = "Project Demo";
+      numTexts = 2;
+    }
+    http.end();
+  } else {
+    Serial.println("WiFi not connected");
+    Texts[0].staticText = "12345";
+    Texts[0].scrollText = "10 Sep 2025,Tea-Rs.10,Coffee-Rs.15";
+    Texts[1].staticText = "738839";
+    Texts[1].scrollText = "Project Demo";
+    numTexts = 2;
+  }
+}
+
+void ScrollingText(int y, uint8_t kecepatan) {
+  static uint32_t prevMillis = 0;
+  static int x = 64;
+  static int currentText = 0;
+
+  if ((millis() - prevMillis) > kecepatan) {
+    prevMillis = millis();
+    Disp.clear();
+    Disp.drawText(0, 0, Texts[currentText].staticText.c_str());
+    Disp.drawText(x, y, Texts[currentText].scrollText.c_str());
+    x--;
+    int textLength = Disp.textWidth(Texts[currentText].scrollText.c_str());
+    if (x < -textLength) {
+      x = 64;
+      currentText = (currentText + 1) % numTexts;
+      if (currentText == 0) fetchEventData();
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  unoSerial.begin(9600);
+  Serial.println("ESP8266 starting...");
+
+  // Read URLs from EEPROM
+  readEEPROM();
+  Serial.println("Loaded URLs from EEPROM:");
+  Serial.println("Server: " + String(serverBaseUrl));
+  Serial.println("Events: " + String(eventsApiUrl));
+
+  // Connect to Wi-Fi
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  String ipAddress = WiFi.localIP().toString();
+  Serial.println("\nWiFi connected, IP: " + ipAddress);
+  unoSerial.println(ipAddress);
+  unoSerial.flush();
+  Serial.println("Sent IP to Arduino: " + ipAddress);
+
+  // Initialize display
+  Disp.start();
+  Disp.setBrightness(50);
+  Disp.setFont(Mono5x7);
+
+  // Initialize web server
+  server.on("/", handleRoot);
+  server.on("/register", handleRegister);
+  server.on("/update_urls", handleUpdateUrls);
+  server.begin();
+  Serial.println("Web server started");
+
+  // Fetch initial event data
+  fetchEventData();
+}
+
+void loop() {
+  server.handleClient();
+  Disp.loop();
+  if (unoSerial.available()) {
+    latestUID = unoSerial.readStringUntil('\n');
+    latestUID.trim();
+    if (latestUID != "") {
+      Serial.println("Received UID: " + latestUID);
+      handleAttendance(latestUID);
+    }
+  }
+  ScrollingText(8, 100);
+}
